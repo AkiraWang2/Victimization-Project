@@ -1,0 +1,2254 @@
+---
+title: "measurement_outcome_analysis"
+author: Akira Wang
+format: html
+editor: visual
+---
+
+# Set Up
+
+```{r include=FALSE}
+library(tidyverse)
+library(psych)
+library(viridis)
+library(brms)
+library(loo)
+library(tidybayes)
+library(bayesplot)
+library(posterior)
+library(cowplot)
+library(purrr)
+library(modelr)
+library(caret)
+library(ggmcmc)
+library(ggthemes)
+library(ggridges)
+
+# help stan run faster
+#rstan_options(auto_write = T)
+#options(mc.cores = parallel::detectCores())
+
+set.seed(122) # for reproducibility
+
+```
+
+```{r, include=FALSE}
+df <- read.csv("/Users/icd/Desktop/UMN/Research/Projects/FYPR/data/measurement_f2.csv", stringsAsFactors = F)
+
+
+```
+
+```{r, include=FALSE}
+
+winsorize_3sd <- function(x) {
+  mean_x <- mean(x, na.rm = TRUE)
+  sd_x <- sd(x, na.rm = TRUE)
+  lower_limit <- mean_x - 3 * sd_x
+  upper_limit <- mean_x + 3 * sd_x
+  x <- ifelse(x < lower_limit, lower_limit, x)
+  x <- ifelse(x > upper_limit, upper_limit, x)
+  return(x)
+}
+
+variables_to_winsorize <- c("factor1_attack", "factor2_witness", "factor3_peer", "pb_pro", "pb_anti", "pb_sub", "delinq", "icu", "cadsl","delinq","ders_total","totalyouthsu_f")
+
+df_clean <-df %>%
+  mutate(across(all_of(variables_to_winsorize), winsorize_3sd))
+
+df_clean <- df_clean  %>% 
+  mutate(site = as.factor(site),
+         familyid = as.factor(familyid),
+         age_c = baseline_age - mean(baseline_age, na.rm = TRUE),
+         sex = as.factor(sex),
+                f1 = factor1_attack - mean(factor1_attack, na.rm = TRUE), 
+                f2 = factor2_witness - mean(factor2_witness, na.rm = TRUE), 
+                f3 = factor3_peer - mean(factor3_peer, na.rm = TRUE),
+                pb_pro_std = scale(pb_pro),
+                pb_anti_std = scale(pb_anti),
+                pb_sub_std = scale(pb_sub),
+                delinq_std = scale (delinq),
+                icu_std = scale (icu),
+                cadsl_std = scale(cadsl),
+                ders_std = scale(ders_total),
+                youthsu_std = scale(totalyouthsu_f)
+        
+         )
+
+df_clean <- df_clean %>% filter(sex!="3")
+
+df_clean <- df_clean %>%
+  mutate(
+    household_income = as.numeric(factor(household_income, ordered = TRUE)),
+    parent_edu = as.numeric(factor(parent_edu, ordered = TRUE))
+  )
+
+df_clean <- df_clean %>%
+  mutate(
+    income_std = scale(household_income, center = TRUE, scale = TRUE),
+    education_std = scale(parent_edu, center = TRUE, scale = TRUE)
+  )
+
+df_clean <- df_clean %>%
+  mutate(
+    SES_composite = rowMeans(select(., income_std, education_std), na.rm = FALSE)
+  )
+
+```
+
+```{r}
+trainIndex <- createDataPartition(df_clean$X, 
+                                   p = .7,
+                                   list = FALSE,
+                                   times = 1)
+train <- df_clean[ trainIndex,]
+valid <- df_clean[-trainIndex,]
+ 
+valid$sex <- droplevels(valid$sex)
+print(levels(valid$sex))
+df_bg1<-df_clean %>% filter(sex=="1")
+ df_bg2<-df_clean %>% filter(sex=="2")
+```
+
+# TRAINING SET
+
+## Callous Unemotional traits & Prosociality
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+
+# multivariate multilevel model equation
+bform4_tr <- bf(mvbind(icu_std, cadsl_std) ~ scale(f1) + age_c + sex + SES_composite +
+               scale(f2)+ scale(f3) + 
+               (1|familyid|site)) + # specify random intercepts
+            set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+bform4_trf1 <- bf(mvbind(icu_std, cadsl_std) ~ scale(f1) + age_c + sex + SES_composite +
+               (1|familyid|site)) + # specify random intercepts
+            set_rescor(TRUE)
+
+bform4_trf2 <- bf(mvbind(icu_std, cadsl_std) ~ scale(f2) + age_c + sex + SES_composite +
+               (1|familyid|site)) + # specify random intercepts
+            set_rescor(TRUE)
+
+bform4_trf3 <- bf(mvbind(icu_std, cadsl_std) ~ scale(f3) + age_c + sex + SES_composite +
+               (1|familyid|site)) + # specify random intercepts
+            set_rescor(TRUE)
+
+train_clean_emo <- train %>%
+  filter(!if_any(c("icu_std", "cadsl_std", "f1","f2","f3" ,"age_c"), is.na))
+
+train_clean_emof1 <- train %>%
+  filter(!if_any(c("icu_std", "cadsl_std", "f1","age_c"), is.na))
+train_clean_emof2 <- train %>%
+  filter(!if_any(c("icu_std", "cadsl_std", "f2","age_c"), is.na))
+train_clean_emof3 <- train %>%
+  filter(!if_any(c("icu_std", "cadsl_std","f3", "age_c"), is.na))
+
+write.csv(train_clean_emo, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_emo.csv")
+
+write.csv(train_clean_emof1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_emof1.csv")
+write.csv(train_clean_emof2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_emof2.csv")
+write.csv(train_clean_emof3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_emof3.csv")
+
+
+# run mvmlm
+
+# mvmlm model training in the discovery set
+
+fit4_tr <- brm(bform4_tr, data = train_clean_emo, chains = 2, cores = 2)
+fit4_trf1 <- brm(bform4_trf1, data = train_clean_emof1, chains = 2, cores = 2)
+fit4_trf2 <- brm(bform4_trf2, data = train_clean_emof2, chains = 2, cores = 2)
+fit4_trf3 <- brm(bform4_trf3, data = train_clean_emof3, chains = 2, cores = 2)
+
+saveRDS(fit4_tr, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_emo_std.rds")
+
+saveRDS(fit4_trf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_emo_stdf1.rds")
+saveRDS(fit4_trf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_emo_stdf2.rds")
+saveRDS(fit4_trf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_emo_stdf3.rds")
+
+summary(fit4_tr)
+```
+
+#### direct violence as the independent variable
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit4_trf1)
+```
+
+#### indirect violence as the independent variable
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit4_trf2)
+```
+
+#### peer victimization as the independent variable, and age and sex as covariates.
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit4_trf3)
+```
+
+#### Three factors and Sex interaction
+
+```{r}
+bform4_trf1sx <- bf(mvbind(icu_std, cadsl_std) ~ scale(f1)*sex + age_c  + SES_composite +
+               (1|familyid|site)) + # specify random intercepts
+            set_rescor(TRUE)
+
+bform4_trf2sx <- bf(mvbind(icu_std, cadsl_std) ~ scale(f2)*sex + age_c + SES_composite +
+               (1|familyid|site)) + # specify random intercepts
+            set_rescor(TRUE)
+
+bform4_trf3sx <- bf(mvbind(icu_std, cadsl_std) ~ scale(f3)*sex + age_c  + SES_composite +
+               (1|familyid|site)) + # specify random intercepts
+            set_rescor(TRUE)
+
+fit4_trf1sx <- brm(bform4_trf1sx, data = train_clean_emof1, chains = 2, cores = 2)
+fit4_trf2sx <- brm(bform4_trf2sx, data = train_clean_emof2, chains = 2, cores = 2)
+fit4_trf3sx <- brm(bform4_trf3sx, data = train_clean_emof3, chains = 2, cores = 2)
+summary(fit4_trf1sx)
+```
+
+```{r}
+summary(fit4_trf2sx)
+```
+
+```{r}
+summary(fit4_trf3sx)
+```
+
+### Variability Explained
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+fit4_tr_r2 <- bayes_R2(fit4_tr)
+fit4_tr_r2f1 <- bayes_R2(fit4_trf1)
+fit4_tr_r2f2 <- bayes_R2(fit4_trf2)
+fit4_tr_r2f3 <- bayes_R2(fit4_trf3)
+
+```
+
+#### Direct Violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+fit4_tr_r2f1
+```
+
+#### Indirect Violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+fit4_tr_r2f2 
+```
+
+#### Peer Victimization
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+fit4_tr_r2f3
+```
+
+### Predictive power of the models
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+# make predictions of new data based on model
+valid_clean_emo <- valid %>%
+  filter(!if_any(c("icu_std", "cadsl_std", "f1","f2","f3","age_c"), is.na))
+write.csv(valid_clean_emo, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_emo.csv")
+
+valid_clean_emof1 <- valid %>%
+  filter(!if_any(c("icu_std", "cadsl_std", "f1","age_c"), is.na))
+write.csv(valid_clean_emof1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_emof1.csv")
+
+valid_clean_emof2 <- valid %>%
+  filter(!if_any(c("icu_std", "cadsl_std","f2","age_c"), is.na))
+write.csv(valid_clean_emof2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_emof2.csv")
+
+valid_clean_emof3 <- valid %>%
+  filter(!if_any(c("icu_std", "cadsl_std","f3","age_c"), is.na))
+write.csv(valid_clean_emof3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_emof3.csv")
+
+
+predictions_icu <- predict(fit4_tr, resp = "icustd", newdata = valid_clean_emo)
+predictions_estimates_icu <- predictions_icu[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_icu <- as.numeric(predictions_estimates_icu)
+# Calculate and display the performance metrics
+results_icu <- data.frame(
+  R2 = R2(predictions_estimates_icu, valid_clean_emo$icu_std), 
+  RMSE = RMSE(predictions_estimates_icu, valid_clean_emo$icu_std), 
+  MAE = MAE(predictions_estimates_icu, valid_clean_emo$icu_std)
+)
+
+print(results_icu)
+# spearman correlation
+rho_icu = cor.test(predictions_icu[,1], valid_clean_emo$icu_std)
+rho_icu
+```
+
+#### Direct violence model predicting unemotionally callous traits in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_icuf1 <- predict(fit4_trf1, resp = "icustd", newdata = valid_clean_emof1)
+predictions_estimates_icuf1 <- predictions_icuf1[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_icuf1 <- as.numeric(predictions_estimates_icuf1)
+# Calculate and display the performance metrics
+results_icuf1 <- data.frame(
+  R2 = R2(predictions_estimates_icuf1, valid_clean_emof1$icu_std), 
+  RMSE = RMSE(predictions_estimates_icuf1, valid_clean_emof1$icu_std), 
+  MAE = MAE(predictions_estimates_icuf1, valid_clean_emof1$icu_std)
+)
+
+print(results_icuf1)
+# spearman correlation
+rho_icuf1 = cor.test(predictions_icuf1[,1], valid_clean_emof1$icu_std)
+rho_icuf1
+```
+
+#### Indirect violence predicting unemotionally callous traits in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_icuf2 <- predict(fit4_trf2, resp = "icustd", newdata = valid_clean_emof2)
+predictions_estimates_icuf2 <- predictions_icuf2[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_icuf2 <- as.numeric(predictions_estimates_icuf2)
+# Calculate and display the performance metrics
+results_icuf2 <- data.frame(
+  R2 = R2(predictions_estimates_icuf2, valid_clean_emof2$icu_std), 
+  RMSE = RMSE(predictions_estimates_icuf2, valid_clean_emof2$icu_std), 
+  MAE = MAE(predictions_estimates_icuf2, valid_clean_emof2$icu_std)
+)
+
+print(results_icuf2)
+# spearman correlation
+rho_icuf2 = cor.test(predictions_icuf2[,1], valid_clean_emof2$icu_std)
+rho_icuf2
+```
+
+#### Peer victimization model predicting unemotionally callous traits in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_icuf3 <- predict(fit4_trf3, resp = "icustd", newdata = valid_clean_emof3)
+predictions_estimates_icuf3 <- predictions_icuf3[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_icuf3 <- as.numeric(predictions_estimates_icuf3)
+# Calculate and display the performance metrics
+results_icuf3 <- data.frame(
+  R2 = R2(predictions_estimates_icuf3, valid_clean_emof3$icu_std), 
+  RMSE = RMSE(predictions_estimates_icuf3, valid_clean_emof3$icu_std), 
+  MAE = MAE(predictions_estimates_icuf3, valid_clean_emof3$icu_std)
+)
+
+print(results_icuf3)
+# spearman correlation
+rho_icuf3 = cor.test(predictions_icuf3[,1], valid_clean_emof3$icu_std)
+rho_icuf3
+```
+
+#### Model 1(all three factors) predicting prosociality traits in replication set
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+predictions_cads <- predict(fit4_tr, resp = "cadslstd", newdata = valid_clean_emo)
+predictions_estimates_cads <- predictions_cads[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_cads <- as.numeric(predictions_estimates_cads)
+# Calculate and display the performance metrics
+results_cads <- data.frame(
+  R2 = R2(predictions_estimates_cads, valid_clean_emo$cadsl_std), 
+  RMSE = RMSE(predictions_estimates_cads, valid_clean_emo$cadsl_std), 
+  MAE = MAE(predictions_estimates_cads, valid_clean_emo$cadsl_std)
+)
+
+print(results_cads)
+# spearman correlation
+rho_cads = cor.test(predictions_cads[,1], valid_clean_emo$cadsl_std)
+rho_cads
+```
+
+#### Direct violence model predicting prosociality traits in the replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_cadsf1 <- predict(fit4_trf1, resp = "cadslstd", newdata = valid_clean_emof1)
+predictions_estimates_cadsf1 <- predictions_cadsf1[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_cadsf1 <- as.numeric(predictions_estimates_cadsf1)
+# Calculate and display the performance metrics
+results_cadsf1 <- data.frame(
+  R2 = R2(predictions_estimates_cadsf1, valid_clean_emof1$cadsl_std), 
+  RMSE = RMSE(predictions_estimates_cadsf1, valid_clean_emof1$cadsl_std), 
+  MAE = MAE(predictions_estimates_cadsf1, valid_clean_emof1$cadsl_std)
+)
+
+print(results_cadsf1)
+# spearman correlation
+rho_cadsf1 = cor.test(predictions_cadsf1[,1], valid_clean_emof1$cadsl_std)
+rho_cadsf1
+```
+
+#### Peer victimization model predicting prosociality traits in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_cadsf3 <- predict(fit4_trf3, resp = "cadslstd", newdata = valid_clean_emof3)
+predictions_estimates_cadsf3 <- predictions_cadsf3[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_cadsf3 <- as.numeric(predictions_estimates_cadsf3)
+# Calculate and display the performance metrics
+results_cadsf3 <- data.frame(
+  R2 = R2(predictions_estimates_cadsf3, valid_clean_emof3$cadsl_std), 
+  RMSE = RMSE(predictions_estimates_cadsf3, valid_clean_emof3$cadsl_std), 
+  MAE = MAE(predictions_estimates_cadsf3, valid_clean_emof3$cadsl_std)
+)
+
+print(results_cadsf3)
+# spearman correlation
+rho_cadsf3 = cor.test(predictions_cadsf3[,1], valid_clean_emof3$cadsl_std)
+rho_cadsf3
+```
+
+#### Indirect violence predicting prosociality traits in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_cadsf2 <- predict(fit4_trf2, resp = "cadslstd", newdata = valid_clean_emof2)
+predictions_estimates_cadsf2 <- predictions_cadsf2[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_cadsf2 <- as.numeric(predictions_estimates_cadsf2)
+# Calculate and display the performance metrics
+results_cadsf2 <- data.frame(
+  R2 = R2(predictions_estimates_cadsf2, valid_clean_emof2$cadsl_std), 
+  RMSE = RMSE(predictions_estimates_cadsf2, valid_clean_emof2$cadsl_std), 
+  MAE = MAE(predictions_estimates_cadsf2, valid_clean_emof2$cadsl_std)
+)
+
+print(results_cadsf2)
+# spearman correlation
+rho_cadsf2 = cor.test(predictions_cadsf2[,1], valid_clean_emof2$cadsl_std)
+rho_cadsf2
+```
+
+## Peer Behavior
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+# multivariate multilevel model equation
+bform5_tr <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~ scale(f1) +
+               scale(f2) + scale(f3) + age_c + sex + SES_composite +
+               (1|familyid|site)) + # specify random intercepts
+            set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+bform5_trf1 <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~ scale(f1) + age_c + sex + SES_composite +
+               (1|familyid|site)) + 
+            set_rescor(TRUE) 
+
+bform5_trf2 <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~ scale(f2) + age_c + sex + SES_composite +
+               (1|familyid|site)) + 
+            set_rescor(TRUE) 
+
+bform5_trf3 <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~ scale(f3) + age_c + sex + SES_composite +
+               (1|familyid|site)) + 
+            set_rescor(TRUE) 
+
+
+train_clean_pb<- train %>%
+  filter(!if_any(c("pb_pro_std", "pb_anti_std", "pb_sub_std","f1","f2","f3" ,"age_c"), is.na))
+write.csv(train_clean_pb, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_pb.csv")
+
+train_clean_pbf1<- train %>%
+  filter(!if_any(c("pb_pro_std", "pb_anti_std", "pb_sub_std","f1", "age_c"), is.na))
+write.csv(train_clean_pbf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_pbf1.csv")
+
+train_clean_pbf2<- train %>%
+  filter(!if_any(c("pb_pro_std", "pb_anti_std", "pb_sub_std","f2","age_c"), is.na))
+write.csv(train_clean_pbf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_pbf2.csv")
+
+train_clean_pbf3<- train %>%
+  filter(!if_any(c("pb_pro_std", "pb_anti_std", "pb_sub_std","f3","age_c"), is.na))
+write.csv(train_clean_pbf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_pbf3.csv")
+
+# run mvmlm
+
+fit5_tr <- brm(bform5_tr, data = train_clean_pb, chains = 2, cores = 2)
+fit5_trf1 <- brm(bform5_trf1, data = train_clean_pbf1, chains = 2, cores = 2)
+fit5_trf2 <- brm(bform5_trf2, data = train_clean_pbf2, chains = 2, cores = 2)
+fit5_trf3 <- brm(bform5_trf3, data = train_clean_pbf3, chains = 2, cores = 2)
+
+saveRDS(fit5_tr, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_pb_std.rds")
+saveRDS(fit5_trf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_pb_stdf1.rds")
+saveRDS(fit5_trf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_pb_stdf2.rds")
+saveRDS(fit5_trf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_pb_stdf3.rds")
+summary(fit5_tr)
+```
+
+#### Direct violence as the independent variable
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit5_trf1)
+```
+
+#### Indirect violence as the independent variable
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit5_trf2)
+```
+
+#### Peer victimization as the independent variable
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit5_trf3)
+```
+
+```{r}
+bform5_trf1sx <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~ scale(f1)*sex + age_c + SES_composite +
+               (1|familyid|site)) + 
+            set_rescor(TRUE) 
+
+bform5_trf2sx <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~ scale(f2)*sex + age_c + SES_composite +
+               (1|familyid|site)) + 
+            set_rescor(TRUE) 
+
+bform5_trf3sx <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~ scale(f3)*sex + age_c  + SES_composite +
+               (1|familyid|site)) + 
+            set_rescor(TRUE) 
+
+
+fit5_trf1sx <- brm(bform5_trf1sx, data = train_clean_pbf1, chains = 2, cores = 2)
+fit5_trf2sx <- brm(bform5_trf2sx, data = train_clean_pbf2, chains = 2, cores = 2)
+fit5_trf3sx <- brm(bform5_trf3sx, data = train_clean_pbf3, chains = 2, cores = 2)
+
+```
+
+```{r}
+summary(fit5_trf1sx)
+```
+
+```{r}
+summary(fit5_trf2sx)
+```
+
+```{r}
+summary(fit5_trf3sx)
+```
+
+### Variability Explained
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+fit5_tr_r2 <- bayes_R2(fit5_tr)
+fit5_tr_r2f1 <- bayes_R2(fit5_trf1)
+fit5_tr_r2f2 <- bayes_R2(fit5_trf2)
+fit5_tr_r2f3 <- bayes_R2(fit5_trf3)
+fit5_tr_r2
+```
+
+#### model include only direct violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+fit5_tr_r2f1
+```
+
+#### Model include only indirect violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+fit5_tr_r2f2
+```
+
+#### Model include only peer victimization
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+fit5_tr_r2f3
+```
+
+### Predictive Power
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+# make predictions of new data based on model
+valid_clean_pb <- valid %>%
+  filter(!if_any(c("pb_pro_std", "pb_anti_std", "pb_sub_std", "f1","f2","f3" , "age_c"), is.na))
+write.csv(valid_clean_pb, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_pb.csv")
+
+valid_clean_pbf1 <- valid %>%
+  filter(!if_any(c("pb_pro_std", "pb_anti_std", "pb_sub_std", "f1","age_c"), is.na))
+write.csv(valid_clean_pbf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_pbf1.csv")
+
+valid_clean_pbf2 <- valid %>%
+  filter(!if_any(c("pb_pro_std", "pb_anti_std", "pb_sub_std", "f2","age_c"), is.na))
+write.csv(valid_clean_pbf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_pbf2.csv")
+
+valid_clean_pbf3 <- valid %>%
+  filter(!if_any(c("pb_pro_std", "pb_anti_std", "pb_sub_std", "f3","age_c"), is.na))
+write.csv(valid_clean_pbf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_pbf3.csv")
+
+predictions_pbpro <- predict(fit5_tr, resp = "pbprostd", newdata = valid_clean_pb)
+predictions_estimates_pbpro <- predictions_pbpro[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_pbpro <- as.numeric(predictions_estimates_pbpro)
+# Calculate and display the performance metrics
+results_pbpro <- data.frame(
+  R2 = R2(predictions_estimates_pbpro, valid_clean_pb$pb_pro_std), 
+  RMSE = RMSE(predictions_estimates_pbpro, valid_clean_pb$pb_pro_std), 
+  MAE = MAE(predictions_estimates_pbpro, valid_clean_pb$pb_pro_std)
+)
+
+print(results_pbpro)
+# spearman correlation
+rho_pbpro = cor.test(predictions_pbpro[,1], valid_clean_pb$pb_pro_std)
+rho_pbpro
+```
+
+#### Direct Violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_pbprof1 <- predict(fit5_trf1, resp = "pbprostd", newdata = valid_clean_pbf1)
+predictions_estimates_pbprof1 <- predictions_pbprof1[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_pbprof1 <- as.numeric(predictions_estimates_pbprof1)
+# Calculate and display the performance metrics
+results_pbprof1 <- data.frame(
+  R2 = R2(predictions_estimates_pbprof1, valid_clean_pbf1$pb_pro_std), 
+  RMSE = RMSE(predictions_estimates_pbprof1, valid_clean_pbf1$pb_pro_std), 
+  MAE = MAE(predictions_estimates_pbprof1, valid_clean_pbf1$pb_pro_std)
+)
+
+print(results_pbprof1)
+# spearman correlation
+rho_pbprof1 = cor.test(predictions_pbprof1[,1], valid_clean_pbf1$pb_pro_std)
+rho_pbprof1
+```
+
+#### Indirect violence predicting peer prosociality in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_pbprof2 <- predict(fit5_trf2, resp = "pbprostd", newdata = valid_clean_pbf2)
+predictions_estimates_pbprof2 <- predictions_pbprof2[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_pbprof2 <- as.numeric(predictions_estimates_pbprof2)
+# Calculate and display the performance metrics
+results_pbprof2 <- data.frame(
+  R2 = R2(predictions_estimates_pbprof2, valid_clean_pbf2$pb_pro_std), 
+  RMSE = RMSE(predictions_estimates_pbprof2, valid_clean_pbf2$pb_pro_std), 
+  MAE = MAE(predictions_estimates_pbprof2, valid_clean_pbf2$pb_pro_std)
+)
+
+print(results_pbprof2)
+# spearman correlation
+rho_pbprof2 = cor.test(predictions_pbprof2[,1], valid_clean_pbf2$pb_pro_std)
+rho_pbprof2
+```
+
+#### Peer victimization predicting peer prosociality in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_pbprof3 <- predict(fit5_trf3, resp = "pbprostd", newdata = valid_clean_pbf3)
+predictions_estimates_pbprof3 <- predictions_pbprof3[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_pbprof3 <- as.numeric(predictions_estimates_pbprof3)
+# Calculate and display the performance metrics
+results_pbprof3 <- data.frame(
+  R2 = R2(predictions_estimates_pbprof3, valid_clean_pbf3$pb_pro_std), 
+  RMSE = RMSE(predictions_estimates_pbprof3, valid_clean_pbf3$pb_pro_std), 
+  MAE = MAE(predictions_estimates_pbprof3, valid_clean_pbf3$pb_pro_std)
+)
+
+print(results_pbprof3)
+# spearman correlation
+rho_pbprof3 = cor.test(predictions_pbprof3[,1], valid_clean_pbf3$pb_pro_std)
+rho_pbprof3
+```
+
+#### All three factors predicting peer antisocial behavior in replication set
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+# make predictions of new data based on model
+
+predictions_pbanti <- predict(fit5_tr, resp = "pbantistd", newdata = valid_clean_pb)
+predictions_estimates_pbanti <- predictions_pbanti[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_pbanti <- as.numeric(predictions_estimates_pbanti)
+# Calculate and display the performance metrics
+results_pbanti <- data.frame(
+  R2 = R2(predictions_estimates_pbanti, valid_clean_pb$pb_anti_std), 
+  RMSE = RMSE(predictions_estimates_pbanti, valid_clean_pb$pb_anti_std), 
+  MAE = MAE(predictions_estimates_pbanti, valid_clean_pb$pb_anti_std)
+)
+
+print(results_pbanti)
+# spearman correlation
+rho_pbanti = cor.test(predictions_pbanti[,1], valid_clean_pb$pb_anti_std)
+rho_pbanti
+```
+
+#### Direct violence predicting peer antisocial behavior in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_pbantif1 <- predict(fit5_trf1, resp = "pbantistd", newdata = valid_clean_pbf1)
+predictions_estimates_pbantif1 <- predictions_pbantif1[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_pbantif1 <- as.numeric(predictions_estimates_pbantif1)
+# Calculate and display the performance metrics
+results_pbantif1 <- data.frame(
+  R2 = R2(predictions_estimates_pbantif1, valid_clean_pbf1$pb_anti_std), 
+  RMSE = RMSE(predictions_estimates_pbantif1, valid_clean_pbf1$pb_anti_std), 
+  MAE = MAE(predictions_estimates_pbantif1, valid_clean_pbf1$pb_anti_std)
+)
+
+print(results_pbantif1)
+# spearman correlation
+rho_pbantif1 = cor.test(predictions_pbantif1[,1], valid_clean_pbf1$pb_anti_std)
+rho_pbantif1
+```
+
+#### Indirect violence predicting peer antisocial behavior in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_pbantif2 <- predict(fit5_trf2, resp = "pbantistd", newdata = valid_clean_pbf2)
+predictions_estimates_pbantif2 <- predictions_pbantif2[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_pbantif2 <- as.numeric(predictions_estimates_pbantif2)
+# Calculate and display the performance metrics
+results_pbantif2 <- data.frame(
+  R2 = R2(predictions_estimates_pbantif2, valid_clean_pbf2$pb_anti_std), 
+  RMSE = RMSE(predictions_estimates_pbantif2, valid_clean_pbf2$pb_anti_std), 
+  MAE = MAE(predictions_estimates_pbantif2, valid_clean_pbf2$pb_anti_std)
+)
+
+print(results_pbantif2)
+# spearman correlation
+rho_pbantif2 = cor.test(predictions_pbantif2[,1], valid_clean_pbf2$pb_anti_std)
+rho_pbantif2
+```
+
+#### Peer victimization predicting peer antisocial behavior in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_pbantif3 <- predict(fit5_trf3, resp = "pbantistd", newdata = valid_clean_pbf3)
+predictions_estimates_pbantif3 <- predictions_pbantif3[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_pbantif3 <- as.numeric(predictions_estimates_pbantif3)
+# Calculate and display the performance metrics
+results_pbantif3 <- data.frame(
+  R2 = R2(predictions_estimates_pbantif3, valid_clean_pbf3$pb_anti_std), 
+  RMSE = RMSE(predictions_estimates_pbantif3, valid_clean_pbf3$pb_anti_std), 
+  MAE = MAE(predictions_estimates_pbantif3, valid_clean_pbf3$pb_anti_std)
+)
+
+print(results_pbantif3)
+# spearman correlation
+rho_pbantif3 = cor.test(predictions_pbantif3[,1], valid_clean_pbf3$pb_anti_std)
+rho_pbantif3
+```
+
+#### All three factors predicting peer substance use in replication set
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+# make predictions of new data based on model
+
+predictions_pbsub <- predict(fit5_tr, resp = "pbsubstd", newdata = valid_clean_pb)
+predictions_estimates_pbsub <- predictions_pbsub[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_pbsub <- as.numeric(predictions_estimates_pbsub)
+# Calculate and display the performance metrics
+results_pbsub <- data.frame(
+  R2 = R2(predictions_estimates_pbsub, valid_clean_pb$pb_sub_std), 
+  RMSE = RMSE(predictions_estimates_pbsub, valid_clean_pb$pb_sub_std), 
+  MAE = MAE(predictions_estimates_pbsub, valid_clean_pb$pb_sub_std)
+)
+
+print(results_pbsub)
+# spearman correlation
+rho_pbsub = cor.test(predictions_pbsub[,1], valid_clean_pb$pb_sub_std)
+rho_pbsub
+```
+
+#### Direct violence predicting peer substance use in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+
+predictions_pbsubf1 <- predict(fit5_trf1, resp = "pbsubstd", newdata = valid_clean_pbf1)
+predictions_estimates_pbsubf1 <- predictions_pbsubf1[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_pbsubf1 <- as.numeric(predictions_estimates_pbsubf1)
+# Calculate and display the performance metrics
+results_pbsubf1 <- data.frame(
+  R2 = R2(predictions_estimates_pbsubf1, valid_clean_pbf1$pb_sub_std), 
+  RMSE = RMSE(predictions_estimates_pbsubf1, valid_clean_pbf1$pb_sub_std), 
+  MAE = MAE(predictions_estimates_pbsubf1, valid_clean_pbf1$pb_sub_std)
+)
+
+print(results_pbsubf1)
+# spearman correlation
+rho_pbsubf1 = cor.test(predictions_pbsubf1[,1], valid_clean_pbf1$pb_sub_std)
+rho_pbsubf1
+```
+
+#### Indirect violence predicting peer substance use in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_pbsubf2 <- predict(fit5_trf2, resp = "pbsubstd", newdata = valid_clean_pbf2)
+predictions_estimates_pbsubf2 <- predictions_pbsubf2[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_pbsubf2 <- as.numeric(predictions_estimates_pbsubf2)
+# Calculate and display the performance metrics
+results_pbsubf2 <- data.frame(
+  R2 = R2(predictions_estimates_pbsubf2, valid_clean_pbf2$pb_sub_std), 
+  RMSE = RMSE(predictions_estimates_pbsubf2, valid_clean_pbf2$pb_sub_std), 
+  MAE = MAE(predictions_estimates_pbsubf2, valid_clean_pbf2$pb_sub_std)
+)
+
+print(results_pbsubf2)
+# spearman correlation
+rho_pbsubf2 = cor.test(predictions_pbsubf2[,1], valid_clean_pbf2$pb_sub_std)
+rho_pbsubf2
+```
+
+#### Peer victimization predicting peer substance use in replication set
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_pbsubf3 <- predict(fit5_trf3, resp = "pbsubstd", newdata = valid_clean_pbf3)
+predictions_estimates_pbsubf3 <- predictions_pbsubf3[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_pbsubf3 <- as.numeric(predictions_estimates_pbsubf3)
+# Calculate and display the performance metrics
+results_pbsubf3 <- data.frame(
+  R2 = R2(predictions_estimates_pbsubf3, valid_clean_pbf3$pb_sub_std), 
+  RMSE = RMSE(predictions_estimates_pbsubf3, valid_clean_pbf3$pb_sub_std), 
+  MAE = MAE(predictions_estimates_pbsubf3, valid_clean_pbf3$pb_sub_std)
+)
+
+print(results_pbsubf3)
+# spearman correlation
+rho_pbsubf3 = cor.test(predictions_pbsubf3[,1], valid_clean_pbf3$pb_sub_std)
+rho_pbsubf3
+```
+
+## Delinquency
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+
+# multivariate multilevel model equation
+bform6_tr <- bf(delinq_std ~ scale(f1) +
+               scale(f2) + scale(f3) + age_c + sex + SES_composite +
+               (1|familyid|site))
+bform6_trf1 <- bf(delinq_std ~ scale(f1) + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+bform6_trf2 <- bf(delinq_std ~ scale(f2) + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+bform6_trf3 <- bf(delinq_std ~ scale(f3) + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+
+train_clean_delinq <- train %>%
+  dplyr::filter(!if_any(c("delinq_std","f1","f2","f3","age_c"), is.na))
+
+train_clean_delinqf1 <- train %>%
+  dplyr::filter(!if_any(c("delinq_std","f1","age_c"), is.na))
+
+train_clean_delinqf2 <- train %>%
+  dplyr::filter(!if_any(c("delinq_std","f2","age_c"), is.na))
+
+train_clean_delinqf3 <- train %>%
+  dplyr::filter(!if_any(c("delinq_std","f3","age_c"), is.na))
+
+write.csv(train_clean_delinq, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_delinq.csv")
+write.csv(train_clean_delinqf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_delinqf1.csv")
+write.csv(train_clean_delinqf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_delinqf2.csv")
+write.csv(train_clean_delinqf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_delinqf3.csv")
+
+# run mvmlm
+fit6_tr <- brm(bform6_tr, data = train_clean_delinq, chains = 2, cores = 2)
+fit6_trf1 <- brm(bform6_trf1, data = train_clean_delinqf1, chains = 2, cores = 2)
+fit6_trf2 <- brm(bform6_trf2, data = train_clean_delinqf1, chains = 2, cores = 2)
+fit6_trf3 <- brm(bform6_trf3, data = train_clean_delinqf1, chains = 2, cores = 2)
+
+saveRDS(fit6_tr, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_delinq_std.rds")
+saveRDS(fit6_trf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_delinq_stdf1.rds")
+saveRDS(fit6_trf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_delinq_stdf2.rds")
+saveRDS(fit6_trf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_delinq_stdf3.rds")
+summary(fit6_tr)
+```
+
+#### Direct violence as the independent variable
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit6_trf1)
+```
+
+#### Indirect violence as the independent variable
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit6_trf2)
+```
+
+#### Peer victimization as the independent variable
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit6_trf3)
+```
+
+### Variability explained
+
+```{r,  echo=FALSE, warning=FALSE, message=FALSE}
+fit6_tr_r2 <- bayes_R2(fit6_tr)
+fit6_tr_r2f1 <- bayes_R2(fit6_trf1)
+fit6_tr_r2f2 <- bayes_R2(fit6_trf2)
+fit6_tr_r2f3 <- bayes_R2(fit6_trf3)
+fit6_tr_r2
+```
+
+```{r}
+# multivariate multilevel model equation
+bform6_trf1sx <- bf(delinq_std ~ scale(f1)*sex + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+bform6_trf2sx <- bf(delinq_std ~ scale(f2)*sex + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+bform6_trf3sx <- bf(delinq_std ~ scale(f3)*sex + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+
+fit6_trf1sx <- brm(bform6_trf1sx, data = train_clean_delinqf1, chains = 2, cores = 2)
+fit6_trf2sx <- brm(bform6_trf2sx, data = train_clean_delinqf1, chains = 2, cores = 2)
+fit6_trf3sx <- brm(bform6_trf3sx, data = train_clean_delinqf1, chains = 2, cores = 2)
+
+```
+
+```{r}
+summary(fit6_trf1sx)
+```
+
+```{r}
+summary(fit6_trf2sx)
+```
+
+```{r}
+summary(fit6_trf3sx)
+```
+
+### Predictive Power
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+# make predictions of new data based on model
+valid_clean_delinq <- valid %>%
+  filter(!if_any(c("delinq_std", "f1","f2","f3","age_c"), is.na))
+valid_clean_delinqf1 <- valid %>%
+  filter(!if_any(c("delinq_std", "f1","age_c"), is.na))
+valid_clean_delinqf2 <- valid %>%
+  filter(!if_any(c("delinq_std", "f2","age_c"), is.na))
+valid_clean_delinqf3 <- valid %>%
+  filter(!if_any(c("delinq_std", "f3","age_c"), is.na))
+
+write.csv(valid_clean_delinq, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_delinq.csv")
+write.csv(valid_clean_delinqf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_delinqf1.csv")
+write.csv(valid_clean_delinqf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_delinqf2.csv")
+write.csv(valid_clean_delinqf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_delinqf3.csv")
+
+predictions_delinq <- predict(fit6_tr, resp = "delinqstd", newdata = valid_clean_delinq)
+predictions_estimates_delinq <- predictions_delinq[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_delinq <- as.numeric(predictions_estimates_delinq)
+# Calculate and display the performance metrics
+results_delinq <- data.frame(
+  R2 = R2(predictions_estimates_delinq, valid_clean_delinq$delinq_std), 
+  RMSE = RMSE(predictions_estimates_delinq, valid_clean_delinq$delinq_std), 
+  MAE = MAE(predictions_estimates_delinq, valid_clean_delinq$delinq_std)
+)
+
+print(results_delinq)
+# spearman correlation
+rho_delinq = cor.test(predictions_delinq[,1], valid_clean_delinq$delinq_std)
+rho_delinq
+
+```
+
+#### Direct violence predicting delinquency
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_delinqf1 <- predict(fit6_trf1, resp = "delinqstd", newdata = valid_clean_delinqf1)
+predictions_estimates_delinqf1 <- predictions_delinqf1[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_delinqf1 <- as.numeric(predictions_estimates_delinqf1)
+# Calculate and display the performance metrics
+results_delinqf1 <- data.frame(
+  R2 = R2(predictions_estimates_delinqf1, valid_clean_delinqf1$delinq_std), 
+  RMSE = RMSE(predictions_estimates_delinqf1, valid_clean_delinqf1$delinq_std), 
+  MAE = MAE(predictions_estimates_delinqf1, valid_clean_delinqf1$delinq_std)
+)
+
+print(results_delinqf1)
+# spearman correlation
+rho_delinqf1 = cor.test(predictions_delinqf1[,1], valid_clean_delinqf1$delinq_std)
+rho_delinqf1
+
+```
+
+#### Indirect violence predicting delinquency
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_delinqf2 <- predict(fit6_trf2, resp = "delinqstd", newdata = valid_clean_delinqf2)
+predictions_estimates_delinqf2 <- predictions_delinqf2[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_delinqf2 <- as.numeric(predictions_estimates_delinqf2)
+# Calculate and display the performance metrics
+results_delinqf2 <- data.frame(
+  R2 = R2(predictions_estimates_delinqf2, valid_clean_delinqf2$delinq_std), 
+  RMSE = RMSE(predictions_estimates_delinqf2, valid_clean_delinqf2$delinq_std), 
+  MAE = MAE(predictions_estimates_delinqf2, valid_clean_delinqf2$delinq_std)
+)
+
+print(results_delinqf2)
+# spearman correlation
+rho_delinqf2 = cor.test(predictions_delinqf2[,1], valid_clean_delinqf2$delinq_std)
+rho_delinqf2
+```
+
+#### Peer victimization predicting delinquency
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_delinqf3 <- predict(fit6_trf3, resp = "delinqstd", newdata = valid_clean_delinqf3)
+predictions_estimates_delinqf3 <- predictions_delinqf3[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_delinqf3 <- as.numeric(predictions_estimates_delinqf3)
+# Calculate and display the performance metrics
+results_delinqf3 <- data.frame(
+  R2 = R2(predictions_estimates_delinqf3, valid_clean_delinqf3$delinq_std), 
+  RMSE = RMSE(predictions_estimates_delinqf3, valid_clean_delinqf3$delinq_std), 
+  MAE = MAE(predictions_estimates_delinqf3, valid_clean_delinqf3$delinq_std)
+)
+
+print(results_delinqf3)
+# spearman correlation
+rho_delinqf3 = cor.test(predictions_delinqf3[,1], valid_clean_delinqf3$delinq_std)
+rho_delinqf3
+```
+
+## DERS
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+# multivariate multilevel model equation
+bform7_tr <- bf(ders_std ~ scale(f1) +
+               scale(f2) + scale(f3) + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+
+bform7_trf1 <- bf(ders_std ~ scale(f1) + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+
+bform7_trf2 <- bf(ders_std ~ scale(f2) + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+bform7_trf3 <- bf(ders_std ~ scale(f3) + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+
+train_clean_ders <- train %>%
+  filter(!if_any(c( "ders_std", "f1","f2","f3", "age_c"), is.na))
+train_clean_dersf1 <- train %>%
+  filter(!if_any(c( "ders_std", "f1","age_c"), is.na))
+train_clean_dersf2 <- train %>%
+  filter(!if_any(c( "ders_std", "f2","age_c"), is.na))
+train_clean_dersf3 <- train %>%
+  filter(!if_any(c( "ders_std", "f3","age_c"), is.na))
+
+write.csv(train_clean_ders, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_ders.csv")
+write.csv(train_clean_dersf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_dersf1.csv")
+write.csv(train_clean_dersf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_dersf2.csv")
+write.csv(train_clean_dersf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_dersf3.csv")
+
+# run mvmlm
+fit7_tr <- brm(bform7_tr, data = train_clean_delinq, chains = 2, cores = 2)
+fit7_trf1 <- brm(bform7_trf1, data = train_clean_delinqf1, chains = 2, cores = 2)
+fit7_trf2<- brm(bform7_trf2, data = train_clean_delinqf2, chains = 2, cores = 2)
+fit7_trf3 <- brm(bform7_trf3, data = train_clean_delinqf3, chains = 2, cores = 2)
+
+saveRDS(fit7_tr, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_ders_std.rds")
+saveRDS(fit7_trf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_ders_stdf1.rds")
+saveRDS(fit7_trf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_ders_stdf2.rds")
+saveRDS(fit7_trf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_ders_stdf3.rds")
+summary(fit7_tr)
+```
+
+#### Direct Violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit7_trf1)
+```
+
+#### indirect violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit7_trf2)
+```
+
+#### peer victimization
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit7_trf3)
+```
+
+```{r}
+# multivariate multilevel model equation
+
+bform7_trf1sx <- bf(ders_std ~ scale(f1)*sex + age_c + SES_composite +
+               (1|familyid|site)) 
+
+bform7_trf2sx <- bf(ders_std ~ scale(f2)*sex + age_c + SES_composite +
+               (1|familyid|site)) 
+bform7_trf3sx <- bf(ders_std ~ scale(f3)*sex + age_c  + SES_composite +
+               (1|familyid|site)) 
+
+
+# run mvmlm
+fit7_trf1sx<- brm(bform7_trf1sx, data = train_clean_delinqf2, chains = 2, cores = 2)
+fit7_trf2sx<- brm(bform7_trf2sx, data = train_clean_delinqf2, chains = 2, cores = 2)
+fit7_trf3sx <- brm(bform7_trf3sx, data = train_clean_delinqf3, chains = 2, cores =2)
+summary(fit7_trf1sx)           
+```
+
+```{r}
+summary(fit7_trf3sx)
+```
+
+### Variability explained
+
+```{r}
+fit7_tr_r2 <- bayes_R2(fit7_tr)
+fit7_tr_r2f1 <- bayes_R2(fit7_trf1)
+fit7_tr_r2f2 <- bayes_R2(fit7_trf2)
+fit7_tr_r2f3 <- bayes_R2(fit7_trf3)
+fit7_tr_r2
+```
+
+#### Direct violence only model
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+fit7_tr_r2f1
+```
+
+#### Indirect violence only model
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+fit7_tr_r2f2
+```
+
+#### Peer victimization model
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+fit7_tr_r2f3
+```
+
+### Predictive Power
+
+```{r,echo=FALSE, warning=FALSE, message=FALSE}
+
+valid_clean_ders <- valid %>%
+  filter(!if_any(c("ders_std", "f1","f2","f3" ,"age_c"), is.na))
+
+valid_clean_dersf1 <- valid %>%
+  filter(!if_any(c("ders_std", "f1","age_c"), is.na))
+valid_clean_dersf2 <- valid %>%
+  filter(!if_any(c("ders_std", "f2","age_c"), is.na))
+valid_clean_dersf3 <- valid %>%
+  filter(!if_any(c("ders_std", "f3","age_c"), is.na))
+
+write.csv(valid_clean_ders, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_ders.csv")
+write.csv(valid_clean_dersf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_dersf1.csv")
+write.csv(valid_clean_dersf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_dersf2.csv")
+write.csv(valid_clean_dersf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_dersf3.csv")
+
+predictions_ders <- predict(fit7_tr, resp = "dersstd", newdata = valid_clean_ders)
+predictions_estimates_ders <- predictions_ders[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_ders <- as.numeric(predictions_estimates_ders)
+# Calculate and display the performance metrics
+results_ders <- data.frame(
+  R2 = R2(predictions_estimates_ders, valid_clean_ders$ders_std), 
+  RMSE = RMSE(predictions_estimates_ders, valid_clean_ders$ders_std), 
+  MAE = MAE(predictions_estimates_ders, valid_clean_ders$ders_std)
+)
+
+print(results_ders)
+# spearman correlation
+rho_ders = cor.test(predictions_ders[,1], valid_clean_ders$ders_std)
+rho_ders
+
+```
+
+#### Direct violence model
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_dersf1 <- predict(fit7_trf1, resp = "dersstd", newdata = valid_clean_dersf1)
+predictions_estimates_dersf1 <- predictions_dersf1[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_dersf1 <- as.numeric(predictions_estimates_dersf1)
+# Calculate and display the performance metrics
+results_dersf1 <- data.frame(
+  R2 = R2(predictions_estimates_dersf1, valid_clean_dersf1$ders_std), 
+  RMSE = RMSE(predictions_estimates_dersf1, valid_clean_dersf1$ders_std), 
+  MAE = MAE(predictions_estimates_dersf1, valid_clean_dersf1$ders_std)
+)
+
+print(results_dersf1)
+# spearman correlation
+rho_dersf1 = cor.test(predictions_dersf1[,1], valid_clean_dersf1$ders_std)
+rho_dersf1
+```
+
+#### Indirect violence model
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_dersf2 <- predict(fit7_trf2, resp = "dersstd", newdata = valid_clean_dersf2)
+predictions_estimates_dersf2 <- predictions_dersf2[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_dersf2 <- as.numeric(predictions_estimates_dersf2)
+# Calculate and display the performance metrics
+results_dersf2 <- data.frame(
+  R2 = R2(predictions_estimates_dersf2, valid_clean_dersf2$ders_std), 
+  RMSE = RMSE(predictions_estimates_dersf2, valid_clean_dersf2$ders_std), 
+  MAE = MAE(predictions_estimates_dersf2, valid_clean_dersf2$ders_std)
+)
+
+print(results_dersf2)
+# spearman correlation
+rho_dersf2 = cor.test(predictions_dersf2[,1], valid_clean_dersf2$ders_std)
+rho_dersf2
+```
+
+#### Peer victimization model
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_dersf3 <- predict(fit7_trf3, resp = "dersstd", newdata = valid_clean_dersf3)
+predictions_estimates_dersf3 <- predictions_dersf3[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_dersf3 <- as.numeric(predictions_estimates_dersf3)
+# Calculate and display the performance metrics
+results_dersf3 <- data.frame(
+  R2 = R2(predictions_estimates_dersf3, valid_clean_dersf3$ders_std), 
+  RMSE = RMSE(predictions_estimates_dersf3, valid_clean_dersf3$ders_std), 
+  MAE = MAE(predictions_estimates_dersf3, valid_clean_dersf3$ders_std)
+)
+
+print(results_dersf3)
+# spearman correlation
+rho_dersf3 = cor.test(predictions_dersf3[,1], valid_clean_dersf3$ders_std)
+rho_dersf3
+```
+
+## Youth Substance use
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+# multivariate multilevel model equation
+bform8_tr <- bf(youthsu_std ~ scale(f1) +
+               scale(f2) + scale(f3) + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+
+bform8_trf1 <- bf(youthsu_std ~ scale(f1) + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+
+bform8_trf2 <- bf(youthsu_std ~ scale(f2) + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+bform8_trf3 <- bf(youthsu_std ~ scale(f3) + age_c + sex + SES_composite +
+               (1|familyid|site)) 
+
+train_clean_youthsu <- train %>%
+  filter(!if_any(c( "youthsu_std", "f1","f2","f3", "age_c"), is.na))
+train_clean_youthsuf1 <- train %>%
+  filter(!if_any(c( "youthsu_std", "f1","age_c"), is.na))
+train_clean_youthsuf2 <- train %>%
+  filter(!if_any(c( "youthsu_std", "f2","age_c"), is.na))
+train_clean_youthsuf3 <- train %>%
+  filter(!if_any(c( "youthsu_std", "f3","age_c"), is.na))
+
+write.csv(train_clean_youthsu, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_youthsu.csv")
+write.csv(train_clean_youthsuf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_youthsuf1.csv")
+write.csv(train_clean_youthsuf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_youthsuf2.csv")
+write.csv(train_clean_youthsuf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/train_clean_youthsuf3.csv")
+
+# run mvmlm
+fit8_tr <- brm(bform8_tr, data = train_clean_youthsu, chains = 2, cores = 2)
+fit8_trf1 <- brm(bform8_trf1, data = train_clean_youthsuf1, chains = 2, cores = 2)
+fit8_trf2<- brm(bform8_trf2, data = train_clean_youthsuf2, chains = 2, cores = 2)
+fit8_trf3 <- brm(bform8_trf3, data = train_clean_youthsuf3, chains = 2, cores = 2)
+
+saveRDS(fit8_tr, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_youthsu_std.rds")
+saveRDS(fit8_trf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_youthsu_stdf1.rds")
+saveRDS(fit8_trf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_youthsu_stdf2.rds")
+saveRDS(fit8_trf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_train_youthsu_stdf3.rds")
+summary(fit8_tr)
+```
+
+#### Direct violence as the independent variable, and age and sex as covariates.
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit8_trf1)
+```
+
+#### Indirect violence as the independent variable, and age and sex as covariates.
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit8_trf2)
+```
+
+#### Peer victimization as the independent variable, and age and sex as covariates.
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+summary(fit8_trf3)
+```
+
+```{r}
+# multivariate multilevel model equation
+
+bform8_trf1sx <- bf(youthsu_std ~ scale(f1)*sex + age_c + SES_composite +
+               (1|familyid|site)) 
+
+bform8_trf2sx <- bf(youthsu_std ~ scale(f2)*sex + age_c + SES_composite +
+               (1|familyid|site)) 
+bform8_trf3sx <- bf(youthsu_std ~ scale(f3)*sex + age_c  + SES_composite +
+               (1|familyid|site)) 
+
+
+# run mvmlm
+fit8_trf1sx<- brm(bform8_trf1sx, data = train_clean_youthsuf2, chains = 2, cores = 2)
+fit8_trf2sx<- brm(bform8_trf2sx, data = train_clean_youthsuf2, chains = 2, cores = 2)
+fit8_trf3sx <- brm(bform8_trf3sx, data = train_clean_youthsuf3, chains = 2, cores =2)
+summary(fit8_trf1sx)           
+```
+
+```{r}
+summary(fit8_trf2sx)
+```
+
+```{r}
+summary(fit8_trf3sx)
+```
+
+### Variability
+
+```{r}
+fit8_tr_r2 <- bayes_R2(fit8_tr)
+fit8_tr_r2f1 <- bayes_R2(fit8_trf1)
+fit8_tr_r2f2 <- bayes_R2(fit8_trf2)
+fit8_tr_r2f3 <- bayes_R2(fit8_trf3)
+fit8_tr_r2
+```
+
+#### Direct violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+fit8_tr_r2f1
+```
+
+#### Indirect violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+fit8_tr_r2f2
+```
+
+#### Peer victimization
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+fit8_tr_r2f3
+```
+
+#### Predictive Power
+
+```{r,echo=FALSE, warning=FALSE, message=FALSE}
+
+valid_clean_youthsu <- valid %>%
+  filter(!if_any(c("youthsu_std", "f1","f2","f3" ,"age_c"), is.na))
+
+valid_clean_youthsuf1 <- valid %>%
+  filter(!if_any(c("youthsu_std", "f1","age_c"), is.na))
+valid_clean_youthsuf2 <- valid %>%
+  filter(!if_any(c("youthsu_std", "f2","age_c"), is.na))
+valid_clean_youthsuf3 <- valid %>%
+  filter(!if_any(c("youthsu_std", "f3","age_c"), is.na))
+
+write.csv(valid_clean_youthsu, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_youthsu.csv")
+write.csv(valid_clean_youthsuf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_youthsuf1.csv")
+write.csv(valid_clean_youthsuf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_youthsuf2.csv")
+write.csv(valid_clean_youthsuf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/valid_clean_youthsuf3.csv")
+
+predictions_youthsu <- predict(fit8_tr, resp = "youthsustd", newdata = valid_clean_youthsu)
+predictions_estimates_youthsu <- predictions_youthsu[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_youthsu <- as.numeric(predictions_estimates_youthsu)
+# Calculate and display the performance metrics
+results_youthsu <- data.frame(
+  R2 = R2(predictions_estimates_youthsu, valid_clean_youthsu$youthsu_std), 
+  RMSE = RMSE(predictions_estimates_youthsu, valid_clean_youthsu$youthsu_std), 
+  MAE = MAE(predictions_estimates_youthsu, valid_clean_youthsu$youthsu_std)
+)
+
+print(results_youthsu)
+# spearman correlation
+rho_youthsu = cor.test(predictions_youthsu[,1], valid_clean_youthsu$youthsu_std)
+rho_youthsu
+
+```
+
+#### Direct violence model
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_youthsuf1 <- predict(fit8_trf1, resp = "youthsustd", newdata = valid_clean_youthsuf1)
+predictions_estimates_youthsuf1 <- predictions_youthsuf1[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_youthsuf1 <- as.numeric(predictions_estimates_youthsuf1)
+# Calculate and display the performance metrics
+results_youthsuf1 <- data.frame(
+  R2 = R2(predictions_estimates_youthsuf1, valid_clean_youthsuf1$youthsu_std), 
+  RMSE = RMSE(predictions_estimates_youthsuf1, valid_clean_youthsuf1$youthsu_std), 
+  MAE = MAE(predictions_estimates_youthsuf1, valid_clean_youthsuf1$youthsu_std)
+)
+
+print(results_youthsuf1)
+# spearman correlation
+rho_youthsuf1 = cor.test(predictions_youthsuf1[,1], valid_clean_youthsuf1$youthsu_std)
+rho_youthsuf1
+```
+
+#### Indirect violence model
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_youthsuf2 <- predict(fit8_trf2, resp = "youthsustd", newdata = valid_clean_youthsuf2)
+predictions_estimates_youthsuf2 <- predictions_youthsuf2[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_youthsuf2 <- as.numeric(predictions_estimates_youthsuf2)
+# Calculate and display the performance metrics
+results_youthsuf2 <- data.frame(
+  R2 = R2(predictions_estimates_youthsuf2, valid_clean_youthsuf2$youthsu_std), 
+  RMSE = RMSE(predictions_estimates_youthsuf2, valid_clean_youthsuf2$youthsu_std), 
+  MAE = MAE(predictions_estimates_youthsuf2, valid_clean_youthsuf2$youthsu_std)
+)
+
+print(results_youthsuf2)
+# spearman correlation
+rho_youthsuf2 = cor.test(predictions_youthsuf2[,1], valid_clean_youthsuf2$youthsu_std)
+rho_youthsuf2
+```
+
+#### Peer victimization model
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+predictions_youthsuf3 <- predict(fit8_trf3, resp = "youthsustd", newdata = valid_clean_youthsuf3)
+predictions_estimates_youthsuf3 <- predictions_youthsuf3[, "Estimate"]
+
+# Ensure the extracted predictions are numeric
+predictions_estimates_youthsuf3 <- as.numeric(predictions_estimates_youthsuf3)
+# Calculate and display the performance metrics
+results_youthsuf3 <- data.frame(
+  R2 = R2(predictions_estimates_youthsuf3, valid_clean_youthsuf3$youthsu_std), 
+  RMSE = RMSE(predictions_estimates_youthsuf3, valid_clean_youthsuf3$youthsu_std), 
+  MAE = MAE(predictions_estimates_youthsuf3, valid_clean_youthsuf3$youthsu_std)
+)
+
+print(results_youthsuf3)
+# spearman correlation
+rho_youthsuf3 = cor.test(predictions_youthsuf3[,1], valid_clean_youthsuf3$youthsu_std)
+rho_youthsuf3
+```
+
+# VALIDATION SET
+
+## Callous unemotional & Prosociality
+
+### Model included three factors
+
+```{r,echo=FALSE , warning=FALSE, message=FALSE}
+# multivariate multilevel model equation
+bform_emo_val <- bf(mvbind(icu_std, cadsl_std) ~  scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite + 
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_emo_val <- brm(bform_emo_val, data = valid_clean_emo, chains = 2, cores = 2, control = list(adapt_delta = 0.95))
+saveRDS(fit_emo_val, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_emo_std.rds")
+summary(fit_emo_val)
+
+```
+
+### Model includes only direct violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_emo_valf1 <- bf(mvbind(icu_std, cadsl_std) ~  scale(f1) + age_c + sex + SES_composite +
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_emo_valf1 <- brm(bform_emo_valf1, data = valid_clean_emof1, chains = 2, cores = 2, control = list(adapt_delta = 0.95))
+saveRDS(fit_emo_valf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_emo_stdf1.rds")
+summary(fit_emo_valf1)
+```
+
+```{r}
+bform_emo_valf1sx <- bf(mvbind(icu_std, cadsl_std) ~  scale(f1)*sex + age_c + + SES_composite +
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_emo_valf1sx <- brm(bform_emo_valf1sx, data = valid_clean_emof1, chains = 2, cores = 2, control = list(adapt_delta = 0.95))
+
+summary(fit_emo_valf1sx)
+```
+
+### Model includes indirect violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_emo_valf2 <- bf(mvbind(icu_std, cadsl_std) ~  scale(f2) + age_c + sex +SES_composite + 
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_emo_valf2 <- brm(bform_emo_valf2, data = valid_clean_emof2, chains = 2, cores = 2, control = list(adapt_delta = 0.95))
+saveRDS(fit_emo_valf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_emo_stdf2.rds")
+summary(fit_emo_valf2)
+```
+
+```{r}
+bform_emo_valf2sx <- bf(mvbind(icu_std, cadsl_std) ~  scale(f2)*sex + age_c + sex +SES_composite + 
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_emo_valf2sx <- brm(bform_emo_valf2sx, data = valid_clean_emof2, chains = 2, cores = 2, control = list(adapt_delta = 0.95))
+
+summary(fit_emo_valf2sx)
+```
+
+### Model includes only peer victimization
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_emo_valf3 <- bf(mvbind(icu_std, cadsl_std) ~  scale(f3) + age_c + sex + SES_composite +
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_emo_valf3 <- brm(bform_emo_valf3, data = valid_clean_emof3, chains = 2, cores = 2, control = list(adapt_delta = 0.95))
+saveRDS(fit_emo_valf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_emo_stdf3.rds")
+summary(fit_emo_valf3)
+```
+
+```{r}
+bform_emo_valf3sx <- bf(mvbind(icu_std, cadsl_std) ~  scale(f3)*sex + age_c + SES_composite +
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_emo_valf3sx <- brm(bform_emo_valf3sx, data = valid_clean_emof3, chains = 2, cores = 2, control = list(adapt_delta = 0.95))
+
+summary(fit_emo_valf3sx)
+```
+
+## peer behavior
+
+### Model includes all three factors
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+bform_pb_val <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~  scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite + 
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_pb_val <- brm(bform_pb_val, data = valid_clean_pb, chains = 2, cores = 2)
+saveRDS(fit_pb_val, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_pb_std.rds")
+summary(fit_pb_val)
+```
+
+### Model include only direct violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_pb_valf1 <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~  scale(f1)  + age_c + sex + SES_composite +
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_pb_valf1 <- brm(bform_pb_valf1, data = valid_clean_pbf1, chains = 2, cores = 2)
+saveRDS(fit_pb_valf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_pb_stdf1.rds")
+summary(fit_pb_valf1)
+```
+
+```{r}
+bform_pb_valf1sx <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~  scale(f1)*sex  + age_c + SES_composite +
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_pb_valf1sx <- brm(bform_pb_valf1sx, data = valid_clean_pbf1, chains = 2, cores = 2)
+
+summary(fit_pb_valf1sx)
+```
+
+### Model include only indirect violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_pb_valf2 <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~  scale(f2)  + age_c + sex + SES_composite + 
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_pb_valf2 <- brm(bform_pb_valf2, data = valid_clean_pbf2, chains = 2, cores = 2)
+saveRDS(fit_pb_valf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_pb_stdf2.rds")
+summary(fit_pb_valf2)
+```
+
+```{r}
+bform_pb_valf2sx <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~  scale(f2)*sex  + age_c  + SES_composite + 
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_pb_valf2sx <- brm(bform_pb_valf2sx, data = valid_clean_pbf2, chains = 2, cores = 2)
+
+summary(fit_pb_valf2sx)
+```
+
+### Model includes only peer victimization
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_pb_valf3 <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~  scale(f3)  + age_c + sex + SES_composite +
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_pb_valf3 <- brm(bform_pb_valf3, data = valid_clean_pbf3, chains = 2, cores = 2)
+saveRDS(fit_pb_valf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_pb_stdf3.rds")
+summary(fit_pb_valf3)
+```
+
+```{r}
+bform_pb_valf3sx <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~  scale(f3)*sex  + age_c  + SES_composite +
+                       (1|familyid|site)) + # specify random intercepts
+                    set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+# run mvmlm
+fit_pb_valf3sx <- brm(bform_pb_valf3sx, data = valid_clean_pbf3, chains = 2, cores = 2)
+
+summary(fit_pb_valf3sx)
+```
+
+## DELINQ
+
+### Model includes all three factors
+
+```{r,echo=FALSE, warning=FALSE, message=FALSE}
+bform_delinq_val <- bf(delinq_std~  scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite + 
+                       (1|familyid|site)) 
+# run mvmlm
+fit_delinq_val <- brm(bform_delinq_val, data = valid_clean_delinq, chains = 2, cores = 2)
+saveRDS(fit_delinq_val, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_delinq_std.rds")
+summary(fit_delinq_val)
+
+```
+
+### Model include only direct violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_delinq_valf1 <- bf(delinq_std ~  scale(f1) + age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_delinq_valf1 <- brm(bform_delinq_valf1, data = valid_clean_delinqf1, chains = 2, cores = 2)
+saveRDS(fit_delinq_valf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_delinq_stdf1.rds")
+summary(fit_delinq_valf1)
+```
+
+```{r}
+bform_delinq_valf1sx <- bf(delinq_std ~  scale(f1)*sex + age_c + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_delinq_valf1sx <- brm(bform_delinq_valf1sx, data = valid_clean_delinqf1, chains = 2, cores = 2)
+
+summary(fit_delinq_valf1sx)
+```
+
+### Model include only indirect violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_delinq_valf2 <- bf(delinq_std ~  scale(f2) + age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_delinq_valf2 <- brm(bform_delinq_valf2, data = valid_clean_delinqf2, chains = 2, cores = 2)
+saveRDS(fit_delinq_valf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_delinq_stdf2.rds")
+summary(fit_delinq_valf2)
+
+```
+
+```{r}
+bform_delinq_valf2sx <- bf(delinq_std ~  scale(f2)*sex + age_c + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_delinq_valf2sx <- brm(bform_delinq_valf2sx, data = valid_clean_delinqf2, chains = 2, cores = 2)
+
+summary(fit_delinq_valf2sx)
+```
+
+### Model include only peer victimization
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_delinq_valf3 <- bf(delinq_std ~  scale(f3)+ age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_delinq_valf3 <- brm(bform_delinq_valf3, data = valid_clean_delinqf3, chains = 2, cores = 2)
+saveRDS(fit_delinq_valf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_delinq_stdf3.rds")
+summary(fit_delinq_valf3)
+```
+
+```{r}
+bform_delinq_valf3sx <- bf(delinq_std ~  scale(f3)*sex + age_c + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_delinq_valf3sx <- brm(bform_delinq_valf3sx, data = valid_clean_delinqf3, chains = 2, cores = 2)
+
+summary(fit_delinq_valf3sx)
+```
+
+## DERS
+
+### Model includes all three factors
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_ders_val <- bf(ders_std ~  scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_ders_val <- brm(bform_ders_val, data = valid_clean_ders, chains = 2, cores = 2)
+saveRDS(fit_ders_val, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_ders_std.rds")
+summary(fit_ders_val)
+```
+
+### Model include only direct violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_ders_valf1 <- bf(ders_std ~  scale(f1) + age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_ders_valf1 <- brm(bform_ders_valf1, data = valid_clean_dersf1, chains = 2, cores = 2)
+saveRDS(fit_ders_valf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_ders_stdf1.rds")
+summary(fit_ders_valf1)
+```
+
+```{r}
+bform_ders_valf1sx <- bf(ders_std ~  scale(f1)*sex + age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_ders_valf1sx <- brm(bform_ders_valf1sx, data = valid_clean_dersf1, chains = 2, cores = 2)
+saveRDS(fit_ders_valf1sx, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_ders_stdf1.rds")
+summary(fit_ders_valf1sx)
+```
+
+### Model include only indirect violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_ders_valf2 <- bf(ders_std ~  scale(f2)  + age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_ders_valf2 <- brm(bform_ders_valf2, data = valid_clean_dersf2, chains = 2, cores = 2)
+saveRDS(fit_ders_valf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_ders_stdf2.rds")
+summary(fit_ders_valf2)
+```
+
+```{r}
+bform_ders_valf2sx <- bf(ders_std ~  scale(f2)*sex  + age_c +  SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_ders_valf2sx <- brm(bform_ders_valf2sx, data = valid_clean_dersf2, chains = 2, cores = 2)
+
+summary(fit_ders_valf2sx)
+```
+
+### Model include only peer victimization
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_ders_valf3 <- bf(ders_std ~  scale(f3)  + age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_ders_valf3 <- brm(bform_ders_valf3, data = valid_clean_dersf3, chains = 2, cores = 2)
+saveRDS(fit_ders_valf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_ders_stdf3.rds")
+summary(fit_ders_valf3)
+```
+
+```{r}
+bform_ders_valf3sx <- bf(ders_std ~  scale(f3)*sex  + age_c + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_ders_valf3sx <- brm(bform_ders_valf3sx, data = valid_clean_dersf3, chains = 2, cores = 2)
+
+summary(fit_ders_valf3sx)
+```
+
+## YOUTH SUB
+
+### Model includes all three factors
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_youthsu_val <- bf(youthsu_std ~  scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_youthsu_val <- brm(bform_youthsu_val, data = valid_clean_youthsu, chains = 2, cores = 2)
+saveRDS(fit_youthsu_val, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_youthsu_std.rds")
+summary(fit_youthsu_val)
+```
+
+### Model include only direct violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_youthsu_valf1 <- bf(youthsu_std ~  scale(f1) + age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_youthsu_valf1 <- brm(bform_youthsu_valf1, data = valid_clean_youthsuf1, chains = 2, cores = 2)
+saveRDS(fit_youthsu_valf1, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_youthsu_stdf1.rds")
+summary(fit_youthsu_valf1)
+```
+
+```{r}
+bform_youthsu_valf1sx <- bf(youthsu_std ~  scale(f1)*sex + age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_youthsu_valf1sx <- brm(bform_youthsu_valf1sx, data = valid_clean_youthsuf1, chains = 2, cores = 2)
+saveRDS(fit_youthsu_valf1sx, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_youthsu_stdf1.rds")
+summary(fit_youthsu_valf1sx)
+```
+
+### Model include only indirect violence
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_youthsu_valf2 <- bf(youthsu_std ~  scale(f2)  + age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_youthsu_valf2 <- brm(bform_youthsu_valf2, data = valid_clean_youthsuf2, chains = 2, cores = 2)
+saveRDS(fit_youthsu_valf2, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_youthsu_stdf2.rds")
+summary(fit_youthsu_valf2)
+```
+
+```{r}
+bform_youthsu_valf2sx <- bf(youthsu_std ~  scale(f2)*sex  + age_c +  SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_youthsu_valf2sx <- brm(bform_youthsu_valf2sx, data = valid_clean_youthsuf2, chains = 2, cores = 2)
+
+summary(fit_youthsu_valf2sx)
+```
+
+### Model include only peer victimization
+
+```{r echo=FALSE, warning=FALSE, message=FALSE}
+bform_youthsu_valf3 <- bf(youthsu_std ~  scale(f3)  + age_c + sex + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_youthsu_valf3 <- brm(bform_youthsu_valf3, data = valid_clean_youthsuf3, chains = 2, cores = 2)
+saveRDS(fit_youthsu_valf3, "/Users/icd/Desktop/UMN/Research/Projects/FYPR/output/Measurement/mvmlm_valid_youthsu_stdf3.rds")
+summary(fit_youthsu_valf3)
+```
+
+```{r}
+bform_youthsu_valf3sx <- bf(youthsu_std ~  scale(f3)*sex  + age_c + SES_composite +
+                       (1|familyid|site)) 
+# run mvmlm
+fit_youthsu_valf3sx <- brm(bform_youthsu_valf3sx, data = valid_clean_youthsuf3, chains = 2, cores = 2)
+
+summary(fit_youthsu_valf3sx)
+```
+
+# LMMM SENSITIVITY ANALYSIS
+
+```{r}
+library(lmerTest)
+library(broom.mixed)
+library(purrr)
+library(tibble)
+
+
+
+# Create a named list of models
+models <- list(
+  "icu_f1"    = lmer(icu_std ~ scale(f1) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "cads_f1"   = lmer(cadsl_std ~ scale(f1) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "icu_f2"    = lmer(icu_std ~ scale(f2) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "cads_f2"   = lmer(cadsl_std ~ scale(f2) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "icu_f3"    = lmer(icu_std ~ scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "cads_f3"   = lmer(cadsl_std ~ scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbpro_f1"  = lmer(pb_pro_std ~ scale(f1) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbpro_f2"  = lmer(pb_pro_std ~ scale(f2) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbpro_f3"  = lmer(pb_pro_std ~ scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbanti_f1" = lmer(pb_anti_std ~ scale(f1) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbanti_f2" = lmer(pb_anti_std ~ scale(f2) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbanti_f3" = lmer(pb_anti_std ~ scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbsub_f1"  = lmer(pb_sub_std ~ scale(f1) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbsub_f2"  = lmer(pb_sub_std ~ scale(f2) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbsub_f3"  = lmer(pb_sub_std ~ scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "delinq_f1" = lmer(delinq_std ~ scale(f1) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "delinq_f2" = lmer(delinq_std ~ scale(f2) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "delinq_f3" = lmer(delinq_std ~ scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "ders_f1"   = lmer(ders_std ~ scale(f1) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "ders_f2"   = lmer(ders_std ~ scale(f2) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "ders_f3"   = lmer(ders_std ~ scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "youthsu_f1"   = lmer(youthsu_std ~ scale(f1) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+   "youthsu_f2"   = lmer(youthsu_std ~ scale(f2) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+   "youthsu_f3"   = lmer(youthsu_std ~ scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean)
+)
+
+
+# Extract beta estimates, CIs, and p-values for the f1/f2/f3 predictors
+results <- map_dfr(names(models), function(name) {
+  model <- models[[name]]
+  coef_df <- broom.mixed::tidy(model, effects = "fixed", conf.int = TRUE)
+  coef_df %>%
+    filter(term %in% c("scale(f1)", "scale(f2)", "scale(f3)")) %>%
+    mutate(model_name = name) %>%
+    select(model_name, term, estimate, conf.low, conf.high, p.value)
+})
+
+
+# Show results
+print(results)
+
+write.csv(results, "/Users/icd/Desktop/results.csv")
+```
+
+```{r}
+# Fit models and store them in a named list
+models_2 <- list(
+  "icu"     = lmer(icu_std ~ scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "cadsl"   = lmer(cadsl_std ~ scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pb_pro"  = lmer(pb_pro_std ~ scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pb_anti" = lmer(pb_anti_std ~ scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pb_sub"  = lmer(pb_sub_std ~ scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "delinq"  = lmer(delinq_std ~ scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "ders"    = lmer(ders_std ~ scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "youthsu"    = lmer(youthsu_std ~ scale(f1) + scale(f2) + scale(f3) + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean)
+)
+
+# Extract term, beta (estimate), CI, and p for f1–f3
+results_2 <- map_dfr(names(models_2), function(name) {
+  model <- models_2[[name]]
+  tidy_df <- broom.mixed::tidy(model, effects = "fixed", conf.int = TRUE)
+  
+  tidy_df %>%
+    filter(term %in% c("scale(f1)", "scale(f2)", "scale(f3)")) %>%
+    mutate(outcome = name) %>%
+    select(outcome, term, estimate, conf.low, conf.high, p.value)
+})
+
+# View results
+print(results_2)
+write.csv(results_2, "/Users/icd/Desktop/results2.csv")
+```
+
+```{r}
+library(lmerTest)
+library(broom.mixed)
+library(purrr)
+library(tibble)
+
+
+
+# Create a named list of models
+models_3 <- list(
+  "icu_f1"    = lmer(icu_std ~ scale(f1)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "cads_f1"   = lmer(cadsl_std ~ scale(f1)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "icu_f2"    = lmer(icu_std ~ scale(f2)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "cads_f2"   = lmer(cadsl_std ~ scale(f2)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "icu_f3"    = lmer(icu_std ~ scale(f3)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "cads_f3"   = lmer(cadsl_std ~ scale(f3)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbpro_f1"  = lmer(pb_pro_std ~ scale(f1)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbpro_f2"  = lmer(pb_pro_std ~ scale(f2)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbpro_f3"  = lmer(pb_pro_std ~ scale(f3)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbanti_f1" = lmer(pb_anti_std ~ scale(f1)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbanti_f2" = lmer(pb_anti_std ~ scale(f2)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbanti_f3" = lmer(pb_anti_std ~ scale(f3)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbsub_f1"  = lmer(pb_sub_std ~ scale(f1)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbsub_f2"  = lmer(pb_sub_std ~ scale(f2)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "pbsub_f3"  = lmer(pb_sub_std ~ scale(f3)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "delinq_f1" = lmer(delinq_std ~ scale(f1)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "delinq_f2" = lmer(delinq_std ~ scale(f2)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "delinq_f3" = lmer(delinq_std ~ scale(f3)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "ders_f1"   = lmer(ders_std ~ scale(f1)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "ders_f2"   = lmer(ders_std ~ scale(f2)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "ders_f3"   = lmer(ders_std ~ scale(f3)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+   "youthsu_f1"   = lmer(youthsu_std ~ scale(f1)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "youthsu_f2"   = lmer(youthsu_std ~ scale(f2)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean),
+  "youthsu_f3"   = lmer(youthsu_std ~ scale(f3)*sex + age_c + sex + SES_composite + (1 | familyid / site), data = df_clean)
+)
+
+# Extract beta estimates, CIs, and p-values for the f1/f2/f3 predictors
+results_3 <- map_dfr(names(models_3), function(name) {
+  model <- models_3[[name]]
+  coef_df <- broom.mixed::tidy(model, effects = "fixed", conf.int = TRUE)
+  coef_df %>%
+    filter(term %in% c("scale(f1):sex2", "scale(f2):sex2", "scale(f3):sex2")) %>%
+    mutate(model_name = name) %>%
+    select(model_name, term, estimate, conf.low, conf.high, p.value)
+})
+
+
+# Show results
+print(results_3)
+
+write.csv(results_3, "/Users/icd/Desktop/results3.csv")
+
+model <- models_3[["icu_f1"]]
+broom.mixed::tidy(model, effects = "fixed", conf.int = TRUE)$term
+```
+
+```{r}
+set.seed(123)  # For reproducibility
+
+# Split df_bg1
+train_indices_bg1 <- sample(seq_len(nrow(df_bg1)), size = 0.7 * nrow(df_bg1))
+train_bg1 <- df_bg1[train_indices_bg1, ]
+test_bg1  <- df_bg1[-train_indices_bg1, ]
+
+# Split df_bg2
+train_indices_bg2 <- sample(seq_len(nrow(df_bg2)), size = 0.7 * nrow(df_bg2))
+train_bg2 <- df_bg2[train_indices_bg2, ]
+test_bg2  <- df_bg2[-train_indices_bg2, ]
+
+```
+
+### Separating boys and girls
+
+```{r}
+# multivariate multilevel model equation
+bg1 <- bf(mvbind(pb_pro_std, pb_anti_std, pb_sub_std) ~ 
+               scale(f2) + age_c + SES_composite +
+               (1|familyid|site)) + # specify random intercepts
+            set_rescor(TRUE) # specify a multivariate model; model residual correlations
+
+
+# run mvmlm
+
+fit_bg1 <- brm(bg1, data = train_bg1, chains = 2, cores = 2)
+
+summary(fit_bg1)
+
+```
+
+```{r}
+fit_bg2 <- brm(bg1, data = train_bg2, chains = 2, cores = 2)
+
+summary(fit_bg2)
+```
+
+```{r}
+fit1_bg1 <- brm(bg1, data = test_bg1, chains = 2, cores = 2)
+
+summary(fit1_bg1)
+```
+
+```{r}
+fit1_bg2 <- brm(bg1, data = test_bg2, chains = 2, cores = 2)
+
+summary(fit1_bg2)
+```
+
+```{r}
+# multivariate multilevel model equation
+bg1_2 <-bf(delinq_std ~ scale(f2) + age_c + SES_composite +
+               (1|familyid|site)) # specify a multivariate model; model residual correlations
+
+
+fit2_bg1 <- brm(bg1_2, data = train_bg1, chains = 2, cores = 2)
+summary(fit2_bg1)
+```
+
+```{r}
+fit2_bg2 <- brm(bg1_2, data = train_bg2, chains = 2, cores = 2)
+
+summary(fit2_bg2)
+```
+
+```{r}
+fit3_bg1 <- brm(bg1_2, data = test_bg1, chains = 2, cores = 2)
+
+summary(fit3_bg1)
+```
+
+```{r}
+fit3_bg2 <- brm(bg1_2, data = test_bg2, chains = 2, cores = 2)
+
+summary(fit3_bg2)
+```
+
+```{r}
+# multivariate multilevel model equation
+bg1_3 <-bf(delinq_std ~ scale(f3) + age_c + SES_composite +
+               (1|familyid|site)) # specify a multivariate model; model residual correlations
+
+
+fit4_bg1 <- brm(bg1_3, data = train_bg1, chains = 2, cores = 2)
+summary(fit4_bg1)
+```
+
+```{r}
+fit4_bg2 <- brm(bg1_3, data = train_bg2, chains = 2, cores = 2)
+summary(fit4_bg2)
+```
+
+```{r}
+fit5_bg1 <- brm(bg1_3, data = test_bg1, chains = 2, cores = 2)
+
+summary(fit5_bg1)
+```
+
+```{r}
+fit5_bg2 <- brm(bg1_3, data = test_bg2, chains = 2, cores = 2)
+
+summary(fit5_bg2)
+```
+
+### posterior contrast
+
+```{r}
+library(brms)
+library(dplyr)
+
+### 1. fit4_tr: ICU + CADSL
+contrasts_emo <- hypothesis(fit4_tr, c(
+  # ICU
+  "icustd_scalef1 - icustd_scalef2 = 0",
+  "icustd_scalef1 - icustd_scalef3 = 0",
+  "icustd_scalef2 - icustd_scalef3 = 0",
+  # CADSL
+  "cadslstd_scalef1 - cadslstd_scalef2 = 0",
+  "cadslstd_scalef1 - cadslstd_scalef3 = 0",
+  "cadslstd_scalef2 - cadslstd_scalef3 = 0"
+))
+df_emo <- as.data.frame(contrasts_emo$hypothesis) %>%
+  mutate(Model = "fit4_tr")
+
+### 2. fit5_tr: PB (3 outcomes)
+contrasts_pb <- hypothesis(fit5_tr, c(
+  # pbpro
+  "pbprostd_scalef1 - pbprostd_scalef2 = 0",
+  "pbprostd_scalef1 - pbprostd_scalef3 = 0",
+  "pbprostd_scalef2 - pbprostd_scalef3 = 0",
+  # pbanti
+  "pbantistd_scalef1 - pbantistd_scalef2 = 0",
+  "pbantistd_scalef1 - pbantistd_scalef3 = 0",
+  "pbantistd_scalef2 - pbantistd_scalef3 = 0",
+  # pbsub
+  "pbsubstd_scalef1 - pbsubstd_scalef2 = 0",
+  "pbsubstd_scalef1 - pbsubstd_scalef3 = 0",
+  "pbsubstd_scalef2 - pbsubstd_scalef3 = 0"
+))
+df_pb <- as.data.frame(contrasts_pb$hypothesis) %>%
+  mutate(Model = "fit5_tr")
+
+### 3. fit6_tr: Delinquency
+contrasts_delinq <- hypothesis(fit6_tr, c(
+  "scalef1 - scalef2 = 0",
+  "scalef1 - scalef3 = 0",
+  "scalef2 - scalef3 = 0"
+))
+df_delinq <- as.data.frame(contrasts_delinq$hypothesis) %>%
+  mutate(Model = "fit6_tr")
+
+### 4. fit7_tr: DERS
+contrasts_ders <- hypothesis(fit7_tr, c(
+  "scalef1 - scalef2 = 0",
+  "scalef1 - scalef3 = 0",
+  "scalef2 - scalef3 = 0"
+))
+df_ders <- as.data.frame(contrasts_ders$hypothesis) %>%
+  mutate(Model = "fit7_tr")
+
+### 5. fit8_tr: Youthsu
+contrasts_youthsu <- hypothesis(fit8_tr, c(
+  "scalef1 - scalef2 = 0",
+  "scalef1 - scalef3 = 0",
+  "scalef2 - scalef3 = 0"
+))
+df_youthsu <- as.data.frame(contrasts_youthsu$hypothesis) %>%
+  mutate(Model = "fit8_tr")
+
+
+### 5. Combine all into one table
+all_contrasts <- bind_rows(df_emo, df_pb, df_delinq, df_ders, df_youthsu) %>%
+  select(Model, Hypothesis, Estimate, CI.Lower, CI.Upper, Post.Prob, Evid.Ratio, Star) %>%
+  rename(
+    Contrast = Hypothesis,
+    Lower95 = CI.Lower,
+    Upper95 = CI.Upper,
+    PosteriorProb = Post.Prob,
+    EvidenceRatio = Evid.Ratio,
+    Sig = Star
+  )
+
+### 6. Save to CSV
+write.csv(all_contrasts, "/Users/icd/Desktop/posterior_contrasts.csv", row.names = FALSE)
+
+```
+
+### LMMs by gender
+
+```{r}
+library(lmerTest)
+library(broom.mixed)
+library(purrr)
+library(tibble)
+
+# Create a named list of models
+models_4 <- list(
+  "pbpro_f2"  = lmer(pb_pro_std ~ scale(f2) + age_c + SES_composite + (1 | familyid / site), data = df_bg1),
+  "delinq_f2" = lmer(delinq_std ~ scale(f2) + age_c + SES_composite + (1 | familyid / site), data = df_bg1),
+  "delinq_f3" = lmer(delinq_std ~ scale(f3) + age_c + SES_composite + (1 | familyid / site), data = df_bg1)
+)
+
+# Extract beta estimates, CIs, and p-values for the f1/f2/f3 predictors
+results_4 <- map_dfr(names(models_4), function(name) {
+  model <- models_4[[name]]
+  coef_df <- broom.mixed::tidy(model, effects = "fixed", conf.int = TRUE)
+  coef_df %>%
+    filter(term %in% c("scale(f2)", "scale(f3)")) %>%
+    mutate(model_name = name) %>%
+    select(model_name, term, estimate, conf.low, conf.high, p.value)
+})
+
+
+# Show results
+print(results_4)
+
+write.csv(results_4, "/Users/icd/Desktop/results4.csv")
+
+
+```
+
+```{r}
+# Create a named list of models
+models_5 <- list(
+  "pbpro_f2"  = lmer(pb_pro_std ~ scale(f2) + age_c + SES_composite + (1 | familyid / site), data = df_bg2),
+  "delinq_f2" = lmer(delinq_std ~ scale(f2) + age_c + SES_composite + (1 | familyid / site), data = df_bg2),
+  "delinq_f3" = lmer(delinq_std ~ scale(f3) + age_c + SES_composite + (1 | familyid / site), data = df_bg2)
+)
+
+# Extract beta estimates, CIs, and p-values for the f1/f2/f3 predictors
+results_5 <- map_dfr(names(models_5), function(name) {
+  model <- models_5[[name]]
+  coef_df <- broom.mixed::tidy(model, effects = "fixed", conf.int = TRUE)
+  coef_df %>%
+    filter(term %in% c("scale(f2)", "scale(f3)")) %>%
+    mutate(model_name = name) %>%
+    select(model_name, term, estimate, conf.low, conf.high, p.value)
+})
+
+
+# Show results
+print(results_5)
+write.csv(results_5, "/Users/icd/Desktop/results5.csv")
+
+
+```
